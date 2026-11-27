@@ -5,11 +5,15 @@ import SwiftUI
 final class OverwriteConflict: @unchecked Sendable {
     let srcURL: URL
     let dstURL: URL
+    /// 작업 대상이 여러 개일 때만 "모두 ..." 버튼을 보여준다
+    let isMultiple: Bool
     private let cont: CheckedContinuation<OverwriteAction, Never>
 
-    init(srcURL: URL, dstURL: URL, continuation: CheckedContinuation<OverwriteAction, Never>) {
+    init(srcURL: URL, dstURL: URL, isMultiple: Bool,
+         continuation: CheckedContinuation<OverwriteAction, Never>) {
         self.srcURL = srcURL
         self.dstURL = dstURL
+        self.isMultiple = isMultiple
         self.cont = continuation
     }
 
@@ -24,10 +28,70 @@ struct OverwriteConflictDialog: View {
     let conflict: OverwriteConflict
     var onResolve: (OverwriteAction) -> Void
 
+    /// 체크하면 남은 충돌에도 같은 선택을 적용한다 (여러 항목 작업일 때만 표시)
+    @State private var applyAll = false
+    /// 키보드로 선택된 버튼 (0 = 건너뛰기, 1 = 이름 변경, 2 = 덮어쓰기)
+    @State private var selected = 0
+    @FocusState private var focused: Bool
+
+    private static let choices: [(label: String, single: OverwriteAction, all: OverwriteAction, destructive: Bool)] = [
+        ("건너뛰기",  .skip,      .skipAll,      false),
+        ("이름 변경", .rename,    .renameAll,    false),
+        ("덮어쓰기",  .overwrite, .overwriteAll, true),
+    ]
+
     private var srcAttrs: FileAttrs { FileAttrs(url: conflict.srcURL) }
     private var dstAttrs: FileAttrs { FileAttrs(url: conflict.dstURL) }
 
     var body: some View {
+        ZStack {
+            // 뒤쪽 UI 클릭 차단 — 다이얼로그 밖으로 포커스가 빠지지 않도록
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { focused = true }
+
+            panel
+                // 포커스용 투명 뷰로 키보드 이벤트 수신
+                .background(
+                    Color.clear
+                        .focusable()
+                        .focused($focused)
+                        .focusEffectDisabled()
+                        .onKeyPress(.leftArrow)  { move(-1); return .handled }
+                        .onKeyPress(.rightArrow) { move(1);  return .handled }
+                        .onKeyPress(.tab)        { move(1);  return .handled }
+                        .onKeyPress(.return)     { choose(selected); return .handled }
+                        .onKeyPress(.space) {
+                            if conflict.isMultiple { applyAll.toggle() }
+                            return .handled
+                        }
+                        .onKeyPress(.escape)     { choose(0); return .handled }   // Esc = 건너뛰기
+                )
+        }
+        .onAppear {
+            selected = 0       // 기본값: 건너뛰기 (안전)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { focused = true }
+        }
+        // 다른 곳으로 포커스가 넘어가면 다시 가져온다
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused {
+                DispatchQueue.main.async { focused = true }
+            }
+        }
+    }
+
+    private func move(_ delta: Int) {
+        let n = Self.choices.count
+        selected = (selected + delta + n) % n
+    }
+
+    private func choose(_ index: Int) {
+        let c = Self.choices[index]
+        onResolve(conflict.isMultiple && applyAll ? c.all : c.single)
+    }
+
+    private var panel: some View {
         VStack(spacing: 0) {
             // 헤더
             HStack(spacing: 8) {
@@ -181,42 +245,43 @@ struct OverwriteConflictDialog: View {
     // MARK: - Button Row
 
     private var buttonRow: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                actionBtn("건너뛰기",    style: .normal) { onResolve(.skip) }
-                actionBtn("모두 건너뛰기", style: .normal) { onResolve(.skipAll) }
-                Spacer()
-                actionBtn("이름 변경",    style: .normal) { onResolve(.rename) }
-                actionBtn("모두 이름 변경", style: .normal) { onResolve(.renameAll) }
+        HStack(spacing: 8) {
+            if conflict.isMultiple {
+                Toggle(isOn: $applyAll) {
+                    Text("모든 항목에 적용")
+                        .font(.system(size: 11))
+                        .foregroundStyle(NX.fileText)
+                }
+                .toggleStyle(.checkbox)
+                .focusable(false)
             }
-            HStack(spacing: 8) {
-                Spacer()
-                actionBtn("덮어쓰기",    style: .destructive) { onResolve(.overwrite) }
-                actionBtn("모두 덮어쓰기", style: .destructive) { onResolve(.overwriteAll) }
+            Spacer()
+            ForEach(Self.choices.indices, id: \.self) { i in
+                actionBtn(Self.choices[i].label,
+                          isSelected: selected == i,
+                          isDestructive: Self.choices[i].destructive) { choose(i) }
             }
         }
     }
 
     @ViewBuilder
-    private func actionBtn(_ label: String, style: BtnStyle,
+    private func actionBtn(_ label: String, isSelected: Bool, isDestructive: Bool,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(style == .destructive ? .white : NX.fileText)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(style == .destructive ? Color.red.opacity(0.8) : NX.headerBg)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(style == .destructive ? Color.clear : NX.separator, lineWidth: 1)
-                }
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .frame(width: 76, height: 24)
+                .foregroundStyle(isSelected
+                    ? (isDestructive ? .white : NX.fileText)
+                    : NX.infoText)
+                .background(isSelected
+                    ? (isDestructive ? Color.red.opacity(0.85) : NX.cursor)
+                    : NX.headerBg)
+                .overlay { Rectangle().strokeBorder(NX.separator, lineWidth: 1) }
         }
         .buttonStyle(.plain)
+        .focusable(false)
     }
-
-    private enum BtnStyle { case normal, destructive }
 
     // MARK: - Helpers
 

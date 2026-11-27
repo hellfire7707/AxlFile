@@ -104,6 +104,15 @@ class AppState {
     // MARK: - 덮어쓰기 충돌 다이얼로그
     var overwriteConflict: OverwriteConflict?
 
+    /// 키보드 포커스를 가져가는 다이얼로그가 떠 있는지.
+    /// 다이얼로그가 닫힐 때 파일 목록으로 포커스를 되돌리는 데 쓴다 — 오버레이 다이얼로그는
+    /// 시트와 달리 SwiftUI 가 포커스를 자동 복구해주지 않아, 닫은 뒤 방향키가 먹지 않는다.
+    var isDialogOpen: Bool {
+        showNewFolder || showNewFile || showRename || showZipName || showDeleteConfirm
+            || showFTP || showViewer || showProperties || showBookmarks || showDiff
+            || showPermissions || errorAlert != nil || overwriteConflict != nil
+    }
+
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let ud   = UserDefaults.standard
@@ -334,7 +343,10 @@ class AppState {
             let action = await withCheckedContinuation { (cont: CheckedContinuation<OverwriteAction, Never>) in
                 Task { @MainActor [weak self] in
                     guard let self else { cont.resume(returning: .skip); return }
-                    self.overwriteConflict = OverwriteConflict(srcURL: srcURL, dstURL: dstURL, continuation: cont)
+                    // totalCount 는 onTotal 에서 충돌 확인 전에 채워진다
+                    let isMultiple = (self.work?.totalCount ?? 2) > 1
+                    self.overwriteConflict = OverwriteConflict(srcURL: srcURL, dstURL: dstURL,
+                                                               isMultiple: isMultiple, continuation: cont)
                 }
             }
 
@@ -638,6 +650,20 @@ class AppState {
         pb.clearContents()
         pb.writeObjects(urls as [NSURL])
         lastPasteboardChangeCount = pb.changeCount
+    }
+
+    /// 활성 패널의 선택 항목(없으면 커서 항목)을 클립보드에 올린다. SFTP 탭은 제외.
+    func copySelectionToClipboard(op: ClipboardOp) {
+        guard let tab = activePane.activeTab, !tab.isSFTP else { return }
+        let items = tab.effectiveSelections.filter { !$0.isParentDir }
+        guard !items.isEmpty else { return }
+        setClipboard(urls: items.map { $0.url }, op: op)
+    }
+
+    func selectAllInActiveTab() {
+        guard let tab = activePane.activeTab else { return }
+        tab.selectedIDs = Set(tab.displayFiles(showHidden: activePane.showHidden)
+            .filter { !$0.isParentDir }.map { $0.id })
     }
 
     // Finder에서 복사한 파일도 붙여넣기 가능 (시스템 클립보드 변경 감지)

@@ -59,6 +59,32 @@ struct AxlFileApp: App {
                 }
             }
             CommandGroup(replacing: .newItem) {}
+            // 편집 메뉴의 기본 잘라내기/복사/붙여넣기 항목이 ⌘X/C/V 를 먼저 가로채고,
+            // 파일 목록에는 처리할 responder 가 없어 비활성 상태로 "띡" 소리만 났다.
+            // 텍스트 입력 중이면 기존 동작으로 넘기고, 그 외엔 파일 클립보드 작업을 한다.
+            CommandGroup(replacing: .pasteboard) {
+                Button("잘라내기") {
+                    editAction(#selector(NSText.cut(_:))) { appState.copySelectionToClipboard(op: .move) }
+                }
+                .keyboardShortcut("x", modifiers: .command)
+                Button("복사하기") {
+                    editAction(#selector(NSText.copy(_:))) { appState.copySelectionToClipboard(op: .copy) }
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                Button("붙여넣기") {
+                    editAction(#selector(NSText.paste(_:))) {
+                        if appState.activePane.activeTab?.isSFTP == false {
+                            Task { await appState.pasteFromClipboard() }
+                        }
+                    }
+                }
+                .keyboardShortcut("v", modifiers: .command)
+                Divider()
+                Button("모두 선택") {
+                    editAction(#selector(NSText.selectAll(_:))) { appState.selectAllInActiveTab() }
+                }
+                .keyboardShortcut("a", modifiers: .command)
+            }
             CommandMenu("파일") {
                 Button("새 파일") { appState.newFileName = ""; appState.showNewFile = true }
                     .keyboardShortcut("n", modifiers: .command)
@@ -87,5 +113,16 @@ struct AxlFileApp: App {
             }
         }
 
+    }
+
+    /// 키 윈도우에서 텍스트 편집 중(필드 에디터가 first responder)이면 표준 편집 액션을 보내고,
+    /// 아니면 파일 작업을 수행한다.
+    @MainActor
+    private func editAction(_ selector: Selector, fileAction: () -> Void) {
+        if NSApp.keyWindow?.firstResponder is NSText {
+            NSApp.sendAction(selector, to: nil, from: nil)
+        } else if !appState.isDialogOpen {
+            fileAction()
+        }
     }
 }

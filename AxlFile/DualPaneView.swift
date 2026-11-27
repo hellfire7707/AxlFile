@@ -25,6 +25,15 @@ struct DualPaneView: View {
         .onChange(of: focusedPane) { _, newVal in
             if let val = newVal { appState.activePaneID = val }
         }
+        // 다이얼로그가 닫히면 활성 패널로 키보드 포커스를 되돌린다
+        // (오버레이 다이얼로그는 시트와 달리 포커스가 자동 복구되지 않는다)
+        .onChange(of: appState.isDialogOpen) { _, open in
+            guard !open else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                focusedPane = appState.activePaneID
+            }
+        }
         .task {
             try? await Task.sleep(for: .milliseconds(80))
             focusedPane = .left
