@@ -4,8 +4,14 @@ import FoundationModels
 
 // MARK: - AI 어시스턴트 (Apple Intelligence 온디바이스 모델)
 //
-// 자연어 요청을 받아 LLM 이 도구(tool)를 호출해 파일 작업을 수행한다.
-// 파일을 바꾸거나 무언가를 실행하는 도구는 반드시 사용자 확인을 거친다.
+// 온디바이스 모델은 작아서 도구 호출(tool calling) 루프에 맡기면 인사말에도 파일을 옮기거나,
+// 실제로는 아무것도 안 하고 "완료했습니다" 라고 답하는 일이 잦았다.
+// 그래서 모델에게는 요청을 "명령 하나"(FileCommand)로 바꾸는 일만 시키고,
+// 경로 해석·실행·결과 메시지는 모두 코드가 맡는다.
+//   - 모델에게 파일 이름·폴더 경로 같은 상황 정보를 주지 않는다 (요청과 무관하게 끌어다 씀).
+//     선택 항목은 "SELECTED" 자리표시자로 받고 코드가 실제 선택으로 바꾼다.
+//   - 복사/이동처럼 헷갈리면 위험한 구분은 요청 문장의 키워드로 한 번 더 확인한다.
+//   - 파일을 바꾸거나 실행하는 작업은 모두 사용자 확인을 거친다.
 // 로컬 파일시스템 전용 (SFTP 탭에서는 동작하지 않음).
 
 struct AIMessage: Identifiable {
@@ -15,7 +21,7 @@ struct AIMessage: Identifiable {
     let text: String
 }
 
-/// 도구가 실행 전 사용자에게 받는 확인 요청
+/// 실행 전 사용자에게 받는 확인 요청
 struct AIConfirmRequest: Identifiable {
     let id = UUID()
     let title: String
@@ -23,6 +29,51 @@ struct AIConfirmRequest: Identifiable {
     let destructive: Bool
     fileprivate let cont: CheckedContinuation<Bool, Never>
 }
+
+// MARK: - 모델 출력 형식
+
+@available(macOS 26.0, *)
+@Generable
+enum AIFileAction {
+    case chat, list, goToFolder, createFolder, rename, copy, move, delete, open, compress, shell
+}
+
+@available(macOS 26.0, *)
+@Generable
+struct AIFileCommand {
+    @Guide(description: """
+        What to do. chat: greeting, thanks, small talk or a question (no file operation). \
+        list: show/count/find files. goToFolder: navigate to a folder. createFolder: make a new folder. \
+        rename: change one item's name. copy: duplicate items (복사). move: relocate items (이동, 옮겨). \
+        delete: remove items (삭제, 지워). open: open or run a file (열어, 실행). \
+        compress: make a zip archive (압축). \
+        shell: anything else that needs a terminal command (검색, 변환 등).
+        """)
+    var action: AIFileAction
+
+    @Guide(description: """
+        Target file or folder names exactly as written in the request. \
+        Use glob patterns for kinds of files, e.g. *.png for png 파일. \
+        Use ["SELECTED"] when the user means the selected item (선택한, 이거, 이 파일, 이 폴더). \
+        Empty if the request names no files.
+        """)
+    var names: [String]
+
+    @Guide(description: """
+        Only for copy, move and goToFolder; otherwise empty. The folder the user named in the request: \
+        "other pane" for 반대 패널/반대편/옆 패널, ~ for 홈, Downloads for 다운로드, Desktop for 데스크탑/바탕화면, \
+        Documents for 문서, Applications for 응용 프로그램, or the folder name/path the user typed.
+        """)
+    var destination: String
+
+    @Guide(description: "rename: the new name. createFolder: the folder name. Empty otherwise.")
+    var newName: String
+
+    @Guide(description: "shell: the zsh command. Empty otherwise.")
+    var command: String
+}
+
+// MARK: - AIAssistant
 
 @available(macOS 26.0, *)
 @MainActor
@@ -38,7 +89,6 @@ final class AIAssistant {
     var panelRect: CGRect?
 
     @ObservationIgnored private weak var appState: AppState?
-    @ObservationIgnored private var session: LanguageModelSession?
     @ObservationIgnored private var task: Task<Void, Never>?
 
     init(appState: AppState) {
@@ -61,38 +111,23 @@ final class AIAssistant {
         }
     }
 
-    // MARK: 세션
+    private static let commandInstructions = """
+        You convert a user's Korean request into one command for AxlFile, a macOS file manager.
+        Pick exactly one action. Never invent file names.
+        Greetings like 하이, 안녕, 고마워 are always chat.
+        """
 
-    private func makeSession() -> LanguageModelSession {
-        let ctx = AIToolContext(appState: appState, assistant: self)
-        let tools: [any Tool] = [
-            ListFilesTool(ctx: ctx),
-            NavigateTool(ctx: ctx),
-            CreateFolderTool(ctx: ctx),
-            RenameTool(ctx: ctx),
-            CopyMoveTool(ctx: ctx),
-            TrashTool(ctx: ctx),
-            OpenFileTool(ctx: ctx),
-            ShellTool(ctx: ctx),
-        ]
-        return LanguageModelSession(tools: tools, instructions: """
-            You are the assistant built into AxlFile, a dual-pane macOS file manager.
-            The user asks you, usually in Korean, to work with files.
-            Always perform the request by calling the tools; never just describe what to do.
-            Relative paths are resolved against the current folder of the active pane.
-            If you don't know exact file names, call listFiles first.
-            When the user says "selected files" or "이 파일", use the selected files given in the context.
-            After the tools finish, reply briefly in Korean saying what was done.
-            If a tool reports that the user cancelled, stop and say it was cancelled.
-            """)
-    }
+    private static let chatInstructions = """
+        You are the friendly assistant in AxlFile, a macOS file manager. Answer briefly in Korean.
+        You can list, open, create, rename, copy, move, delete and compress files, \
+        go to folders and run shell commands.
+        Never say you already did a file operation.
+        """
 
     func reset() {
-        task?.cancel()
-        session = nil
+        stop()
         messages = []
         isBusy = false
-        cancelPendingConfirm()
     }
 
     func stop() {
@@ -109,7 +144,7 @@ final class AIAssistant {
             messages.append(AIMessage(role: .error, text: reason))
             return
         }
-        guard let appState, let tab = appState.activePane.activeTab else { return }
+        guard let tab = appState?.activePane.activeTab else { return }
         if tab.isSFTP {
             messages.append(AIMessage(role: .error, text: "AI 작업은 로컬 폴더에서만 사용할 수 있습니다."))
             return
@@ -118,56 +153,334 @@ final class AIAssistant {
         messages.append(AIMessage(role: .user, text: prompt))
         isBusy = true
 
-        let full = contextText(appState: appState, tab: tab) + "\n\n요청: " + prompt
-        if session == nil { session = makeSession() }
-        let session = self.session!
-
         task = Task { [weak self] in
+            guard let self else { return }
             do {
-                let response = try await session.respond(to: full)
-                self?.messages.append(AIMessage(role: .assistant, text: response.content))
-            } catch is CancellationError {
-                self?.messages.append(AIMessage(role: .error, text: "중단했습니다."))
-            } catch let error as LanguageModelSession.GenerationError {
-                if case .exceededContextWindowSize = error {
-                    // 대화가 길어지면 새 세션으로 시작
-                    self?.session = nil
-                    self?.messages.append(AIMessage(role: .error,
-                        text: "대화가 너무 길어져 새 대화로 시작합니다. 다시 요청해주세요."))
+                // 1) 요청 → 명령 하나 (greedy: 같은 요청엔 항상 같은 해석)
+                let session = LanguageModelSession(instructions: Self.commandInstructions)
+                var cmd = try await session.respond(to: prompt, generating: AIFileCommand.self,
+                                                    options: GenerationOptions(samplingMode: .greedy)).content
+                cmd.action = Self.checkedAction(cmd.action, for: prompt)
+                try Task.checkCancellation()
+
+                // 2) 코드가 실행
+                if cmd.action == .chat {
+                    let chat = LanguageModelSession(instructions: Self.chatInstructions)
+                    let reply = try await chat.respond(to: prompt).content
+                    self.messages.append(AIMessage(role: .assistant, text: reply))
                 } else {
-                    self?.messages.append(AIMessage(role: .error, text: error.localizedDescription))
+                    try await self.execute(cmd)
                 }
+            } catch is CancellationError {
+                self.messages.append(AIMessage(role: .error, text: "중단했습니다."))
+            } catch let e as AIError {
+                self.messages.append(AIMessage(role: .error, text: e.message))
             } catch {
-                self?.messages.append(AIMessage(role: .error, text: error.localizedDescription))
+                self.messages.append(AIMessage(role: .error, text: error.localizedDescription))
             }
-            self?.isBusy = false
-            if let appState = self?.appState {
-                await appState.reload(pane: appState.leftPane)
-                await appState.reload(pane: appState.rightPane)
-            }
+            self.isBusy = false
         }
     }
 
-    private func contextText(appState: AppState, tab: TabInfo) -> String {
-        let other = appState.activePaneID == .left ? appState.rightPane : appState.leftPane
-        let selected = tab.effectiveSelections.filter { !$0.isParentDir }.map { $0.name }
-        var s = "현재 폴더: \(tab.url.path)"
-        if !selected.isEmpty {
-            s += "\n선택된 파일: " + selected.prefix(30).joined(separator: ", ")
+    /// 복사/이동·삭제 같은 위험한 구분은 모델 판단만 믿지 않고 요청 문장의 키워드로 확인한다.
+    /// (예: "report.txt를 문서 폴더로 복사해줘" 를 모델이 항상 move 로 해석했다)
+    private static func checkedAction(_ action: AIFileAction, for prompt: String) -> AIFileAction {
+        let p = prompt.lowercased()
+        let saysCopy = ["복사", "카피", "copy", "복제"].contains { p.contains($0) }
+        let saysMove = ["이동", "옮겨", "옮기", "move"].contains { p.contains($0) }
+        switch action {
+        case .copy, .move:
+            if saysCopy && !saysMove { return .copy }
+            if saysMove && !saysCopy { return .move }
+            return action
+        case .goToFolder:
+            // "a.png를 images 로 이동" 처럼 파일 이동을 폴더 이동으로 오해하는 경우는 그대로 둔다
+            // (goToFolder 는 파일을 바꾸지 않으므로 안전)
+            return action
+        default:
+            return action
         }
-        if let ot = other.activeTab, !ot.isSFTP {
-            s += "\n반대 패널 폴더: \(ot.url.path)"
-        }
-        return s
     }
 
-    // MARK: 도구 → UI 연결
+    // MARK: 실행
 
-    fileprivate func log(_ text: String) {
+    private struct AIError: Error { let message: String }
+
+    private var tab: TabInfo {
+        get throws {
+            guard let tab = appState?.activePane.activeTab, !tab.isSFTP else {
+                throw AIError(message: "AI 작업은 로컬 폴더에서만 사용할 수 있습니다.")
+            }
+            return tab
+        }
+    }
+
+    private func execute(_ cmd: AIFileCommand) async throws {
+        let tab = try self.tab
+        let dir = tab.url
+        let fm = FileManager.default
+
+        switch cmd.action {
+        case .chat:
+            break
+
+        case .list:
+            var patterns = cmd.names.map(Self.cleanName).filter { !$0.isEmpty && $0 != "SELECTED" }
+            // "txt 파일 찾아줘" → names=["txt"] 로 오는 경우 확장자로 취급
+            patterns = patterns.map { p in
+                (p.contains("*") || p.contains(".") || fm.fileExists(atPath: dir.appendingPathComponent(p).path))
+                    ? p : "*.\(p)"
+            }
+            let all = Self.visibleItems(in: dir)
+            let matched = patterns.isEmpty ? all : all.filter { name in patterns.contains { Self.glob($0, name) } }
+            if matched.isEmpty {
+                messages.append(AIMessage(role: .assistant, text: "해당하는 파일이 없습니다."))
+                return
+            }
+            // 찾은 파일은 패널에서 선택해 보여준다
+            if !patterns.isEmpty {
+                let set = Set(matched)
+                tab.selectedIDs = Set(tab.files.filter { set.contains($0.name) }.map { $0.id })
+            }
+            let shown = matched.prefix(30).joined(separator: "\n")
+            let more = matched.count > 30 ? "\n… 외 \(matched.count - 30)개" : ""
+            messages.append(AIMessage(role: .assistant,
+                text: "\(matched.count)개 항목" + (patterns.isEmpty ? "" : " (패널에서 선택함)") + ":\n" + shown + more))
+
+        case .goToFolder:
+            let target = !cmd.destination.isEmpty ? cmd.destination : (cmd.names.first ?? "")
+            let url = try folderURL(target)
+            guard let appState else { return }
+            appState.navigate(tab: tab, to: url)
+            log("📂 \(Self.display(url)) 로 이동")
+
+        case .createFolder:
+            let name = Self.cleanName(!cmd.newName.isEmpty ? cmd.newName : (cmd.names.first ?? ""))
+            guard !name.isEmpty, !name.contains("/") else { throw AIError(message: "만들 폴더 이름을 알려주세요.") }
+            let url = dir.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) { throw AIError(message: "'\(name)' 이(가) 이미 있습니다.") }
+            guard await confirm(title: "새 폴더 만들기", detail: Self.display(url), destructive: false) else { return cancelled() }
+            try fm.createDirectory(at: url, withIntermediateDirectories: false)
+            log("📁 폴더 생성: \(name)")
+
+        case .rename:
+            let src = try sources(cmd.names, in: tab)
+            guard src.count == 1 else { throw AIError(message: "이름을 바꿀 항목 하나를 지정해주세요.") }
+            let newName = Self.cleanName(cmd.newName)
+            guard !newName.isEmpty, !newName.contains("/") else { throw AIError(message: "새 이름을 알려주세요.") }
+            let dst = src[0].deletingLastPathComponent().appendingPathComponent(newName)
+            if fm.fileExists(atPath: dst.path) { throw AIError(message: "'\(newName)' 이(가) 이미 있습니다.") }
+            guard await confirm(title: "이름 변경",
+                                detail: "\(src[0].lastPathComponent)  →  \(newName)", destructive: false) else { return cancelled() }
+            try fm.moveItem(at: src[0], to: dst)
+            log("✏️ \(src[0].lastPathComponent) → \(newName)")
+
+        case .copy, .move:
+            let isMove = cmd.action == .move
+            let verb = isMove ? "이동" : "복사"
+            let src = try sources(cmd.names, in: tab)
+            guard !cmd.destination.isEmpty else { throw AIError(message: "어디로 \(verb)할지 알려주세요.") }
+            let dest = try folderURL(cmd.destination)
+            guard await confirm(title: "\(src.count)개 항목 \(verb)",
+                                detail: Self.listText(src) + "\n\n→ \(Self.display(dest))",
+                                destructive: isMove) else { return cancelled() }
+            var done = 0, skipped: [String] = []
+            for s in src {
+                let d = dest.appendingPathComponent(s.lastPathComponent)
+                if fm.fileExists(atPath: d.path) { skipped.append(s.lastPathComponent); continue }
+                do {
+                    if isMove { try fm.moveItem(at: s, to: d) } else { try fm.copyItem(at: s, to: d) }
+                    done += 1
+                } catch { skipped.append(s.lastPathComponent) }
+            }
+            log("📦 \(done)개 \(verb) → \(Self.display(dest))")
+            if !skipped.isEmpty {
+                messages.append(AIMessage(role: .error,
+                    text: "건너뜀 (이미 있거나 실패): " + skipped.prefix(10).joined(separator: ", ")))
+            }
+
+        case .delete:
+            let src = try sources(cmd.names, in: tab)
+            guard await confirm(title: "\(src.count)개 항목을 휴지통으로",
+                                detail: Self.listText(src), destructive: true) else { return cancelled() }
+            var done = 0
+            for s in src { if (try? fm.trashItem(at: s, resultingItemURL: nil)) != nil { done += 1 } }
+            log("🗑 \(done)개 휴지통으로 이동")
+
+        case .open:
+            let src = try sources(cmd.names, in: tab)
+            guard await confirm(title: "열기 / 실행", detail: Self.listText(src), destructive: false) else { return cancelled() }
+            for s in src { NSWorkspace.shared.open(s) }
+            log("▶️ 열기: " + src.map { $0.lastPathComponent }.joined(separator: ", "))
+
+        case .compress:
+            let src = try sources(cmd.names, in: tab)
+            let base = src.count == 1 ? src[0].deletingPathExtension().lastPathComponent : "압축"
+            let zip = Self.uniqueURL(dir.appendingPathComponent(base + ".zip"))
+            guard await confirm(title: "ZIP 압축",
+                                detail: Self.listText(src) + "\n\n→ \(zip.lastPathComponent)", destructive: false) else { return cancelled() }
+            try await createZip(from: src, to: zip)
+            log("🗜 압축 완료: \(zip.lastPathComponent)")
+
+        case .shell:
+            let command = cmd.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !command.isEmpty else { throw AIError(message: "실행할 명령을 만들지 못했습니다. 더 구체적으로 말해주세요.") }
+            guard await confirm(title: "셸 명령 실행",
+                                detail: "$ \(command)\n\n위치: \(Self.display(dir))", destructive: true) else { return cancelled() }
+            log("⌨️ $ \(command)")
+            let out = await Self.runShell(command, in: dir)
+            if !out.isEmpty { log(out) }
+        }
+
+        await reloadPanes()
+    }
+
+    private func cancelled() {
+        messages.append(AIMessage(role: .error, text: "취소했습니다."))
+    }
+
+    private func reloadPanes() async {
+        guard let appState else { return }
+        await appState.reload(pane: appState.leftPane)
+        await appState.reload(pane: appState.rightPane)
+    }
+
+    // MARK: 이름 · 경로 해석
+
+    private static func cleanName(_ s: String) -> String {
+        s.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\"'`[]"))
+    }
+
+    /// 모델이 준 이름들 → 현재 폴더의 실제 파일 URL. SELECTED 는 실제 선택(없으면 커서) 항목.
+    private func sources(_ names: [String], in tab: TabInfo) throws -> [URL] {
+        let dir = tab.url
+        var result: [URL] = []
+        let cleaned = names.map(Self.cleanName).filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { throw AIError(message: "어떤 파일인지 알려주세요.") }
+        for n in cleaned {
+            if n.uppercased() == "SELECTED" {
+                let sel = tab.effectiveSelections.filter { !$0.isParentDir }.map { $0.url }
+                guard !sel.isEmpty else { throw AIError(message: "선택된 파일이 없습니다.") }
+                result += sel
+            } else if n.contains("*") || n.contains("?") {
+                let matched = Self.visibleItems(in: dir).filter { Self.glob(n, $0) }
+                guard !matched.isEmpty else { throw AIError(message: "'\(n)' 에 해당하는 파일이 없습니다.") }
+                result += matched.map { dir.appendingPathComponent($0) }
+            } else {
+                let url = n.hasPrefix("/") ? URL(fileURLWithPath: n)
+                        : n.hasPrefix("~") ? URL(fileURLWithPath: (n as NSString).expandingTildeInPath)
+                        : dir.appendingPathComponent(n)
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    throw AIError(message: "'\(n)' 을(를) 찾을 수 없습니다.")
+                }
+                result.append(url)
+            }
+        }
+        // 중복 제거 (순서 유지)
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.path).inserted }
+    }
+
+    /// 폴더 이름(한국어 별칭·"other pane" 포함) → 실제 폴더 URL
+    private func folderURL(_ raw: String) throws -> URL {
+        let s = Self.cleanName(raw)
+        let key = s.lowercased()
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+
+        var url: URL?
+        if ["반대", "other pane", "otherpane", "옆 패널", "옆패널", "다른 패널"].contains(where: { key.contains($0) }) {
+            guard let appState else { throw AIError(message: "반대 패널을 찾을 수 없습니다.") }
+            let other = appState.activePaneID == .left ? appState.rightPane : appState.leftPane
+            guard let ot = other.activeTab, !ot.isSFTP else { throw AIError(message: "반대 패널이 로컬 폴더가 아닙니다.") }
+            url = ot.url
+        } else {
+            let aliases: [String: URL] = [
+                "~": home, "홈": home, "home": home, "홈 폴더": home,
+                "다운로드": home.appendingPathComponent("Downloads"), "downloads": home.appendingPathComponent("Downloads"),
+                "데스크탑": home.appendingPathComponent("Desktop"), "바탕화면": home.appendingPathComponent("Desktop"),
+                "desktop": home.appendingPathComponent("Desktop"),
+                "문서": home.appendingPathComponent("Documents"), "documents": home.appendingPathComponent("Documents"),
+                "응용 프로그램": URL(fileURLWithPath: "/Applications"), "applications": URL(fileURLWithPath: "/Applications"),
+            ]
+            let stripped = key.replacingOccurrences(of: " 폴더", with: "")
+            if let a = aliases[key] ?? aliases[stripped] {
+                url = a
+            } else if s.hasPrefix("/") {
+                url = URL(fileURLWithPath: s)
+            } else if s.hasPrefix("~") {
+                url = URL(fileURLWithPath: (s as NSString).expandingTildeInPath)
+            } else if let dir = try? self.tab.url {
+                // 현재 폴더 → 홈 순서로 찾는다
+                let local = dir.appendingPathComponent(s)
+                url = fm.fileExists(atPath: local.path) ? local : home.appendingPathComponent(s)
+            }
+        }
+        var isDir: ObjCBool = false
+        guard let url, fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            throw AIError(message: "'\(s)' 폴더를 찾을 수 없습니다.")
+        }
+        return url.standardizedFileURL
+    }
+
+    private static func visibleItems(in dir: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { !$0.hasPrefix(".") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// 대소문자 무시 glob 매칭 (*.PNG 도 *.png 로)
+    private static func glob(_ pattern: String, _ name: String) -> Bool {
+        fnmatch(pattern.lowercased(), name.lowercased(), 0) == 0
+    }
+
+    private static func uniqueURL(_ url: URL) -> URL {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        for i in 2...999 {
+            let u = url.deletingLastPathComponent().appendingPathComponent("\(base) \(i).\(ext)")
+            if !fm.fileExists(atPath: u.path) { return u }
+        }
+        return url
+    }
+
+    private static func display(_ url: URL) -> String {
+        (url.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private static func listText(_ urls: [URL]) -> String {
+        urls.prefix(10).map { $0.lastPathComponent }.joined(separator: "\n")
+            + (urls.count > 10 ? "\n… 외 \(urls.count - 10)개" : "")
+    }
+
+    private static func runShell(_ command: String, in dir: URL) async -> String {
+        await Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            p.arguments = ["-lc", command]
+            p.currentDirectoryURL = dir
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do { try p.run() } catch { return error.localizedDescription }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            var out = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.count > 1500 { out = String(out.prefix(1500)) + "\n…(생략)" }
+            if p.terminationStatus != 0 { out += "\n(종료 코드 \(p.terminationStatus))" }
+            return out
+        }.value
+    }
+
+    // MARK: 확인 · 로그
+
+    private func log(_ text: String) {
         messages.append(AIMessage(role: .action, text: text))
     }
 
-    fileprivate func confirm(title: String, detail: String, destructive: Bool) async -> Bool {
+    private func confirm(title: String, detail: String, destructive: Bool) async -> Bool {
         isCollapsed = false     // 확인이 필요하면 접혀 있어도 펼친다
         return await withCheckedContinuation { cont in
             pendingConfirm = AIConfirmRequest(title: title, detail: detail,
@@ -183,353 +496,6 @@ final class AIAssistant {
 
     private func cancelPendingConfirm() {
         if pendingConfirm != nil { answerConfirm(false) }
-    }
-}
-
-// MARK: - 도구 공용 컨텍스트
-
-@available(macOS 26.0, *)
-final class AIToolContext: @unchecked Sendable {
-    weak var appState: AppState?
-    weak var assistant: AIAssistant?
-
-    init(appState: AppState?, assistant: AIAssistant) {
-        self.appState = appState
-        self.assistant = assistant
-    }
-
-    @MainActor var currentDir: URL? {
-        guard let tab = appState?.activePane.activeTab, !tab.isSFTP else { return nil }
-        return tab.url
-    }
-
-    /// 상대 경로는 활성 패널 현재 폴더 기준, ~ 는 홈으로 해석
-    @MainActor func resolve(_ path: String) -> URL? {
-        let p = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !p.isEmpty else { return currentDir }
-        if p.hasPrefix("/") { return URL(fileURLWithPath: p).standardizedFileURL }
-        if p == "~" || p.hasPrefix("~/") {
-            return URL(fileURLWithPath: (p as NSString).expandingTildeInPath).standardizedFileURL
-        }
-        return currentDir?.appendingPathComponent(p).standardizedFileURL
-    }
-
-    @MainActor func log(_ text: String) { assistant?.log(text) }
-
-    @MainActor func confirm(_ title: String, _ detail: String, destructive: Bool = false) async -> Bool {
-        guard let assistant else { return false }
-        return await assistant.confirm(title: title, detail: detail, destructive: destructive)
-    }
-
-    @MainActor func reloadPanes() async {
-        guard let appState else { return }
-        await appState.reload(pane: appState.leftPane)
-        await appState.reload(pane: appState.rightPane)
-    }
-}
-
-nonisolated private let cancelledMessage = "The user cancelled this action. Do not retry."
-
-nonisolated private func displayPath(_ url: URL) -> String {
-    (url.path as NSString).abbreviatingWithTildeInPath
-}
-
-// MARK: - 도구: 파일 목록
-
-@available(macOS 26.0, *)
-struct ListFilesTool: Tool {
-    let ctx: AIToolContext
-    let name = "listFiles"
-    let description = "List the files and folders in a folder. Use an empty path for the current folder."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Folder path, absolute or relative to the current folder. Empty for the current folder.")
-        var path: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let dir = await ctx.resolve(arguments.path) else { return "No current folder." }
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {
-            return "Cannot read folder \(dir.path)."
-        }
-        let visible = names.filter { !$0.hasPrefix(".") }.sorted {
-            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
-        }
-        let limit = 80
-        var lines: [String] = []
-        for n in visible.prefix(limit) {
-            var isDir: ObjCBool = false
-            fm.fileExists(atPath: dir.appendingPathComponent(n).path, isDirectory: &isDir)
-            lines.append(isDir.boolValue ? "[DIR] \(n)" : n)
-        }
-        if visible.count > limit { lines.append("... and \(visible.count - limit) more") }
-        return "Folder \(dir.path) (\(visible.count) items):\n" + lines.joined(separator: "\n")
-    }
-}
-
-// MARK: - 도구: 폴더 이동 (패널 탐색)
-
-@available(macOS 26.0, *)
-struct NavigateTool: Tool {
-    let ctx: AIToolContext
-    let name = "goToFolder"
-    let description = "Show a folder in the active pane of the file manager."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Folder path, absolute or relative to the current folder.")
-        var path: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let url = await ctx.resolve(arguments.path) else { return "Invalid path." }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
-            return "Folder not found: \(url.path)"
-        }
-        await MainActor.run {
-            guard let appState = ctx.appState, let tab = appState.activePane.activeTab else { return }
-            appState.navigate(tab: tab, to: url)
-            ctx.log("📂 \(displayPath(url)) 로 이동")
-        }
-        return "Now showing \(url.path)."
-    }
-}
-
-// MARK: - 도구: 새 폴더
-
-@available(macOS 26.0, *)
-struct CreateFolderTool: Tool {
-    let ctx: AIToolContext
-    let name = "createFolder"
-    let description = "Create a new folder."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Path of the folder to create, absolute or relative to the current folder.")
-        var path: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let url = await ctx.resolve(arguments.path) else { return "Invalid path." }
-        guard await ctx.confirm("새 폴더 만들기", displayPath(url)) else { return cancelledMessage }
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        } catch {
-            return "Failed: \(error.localizedDescription)"
-        }
-        await ctx.log("📁 폴더 생성: \(displayPath(url))")
-        await ctx.reloadPanes()
-        return "Created folder \(url.path)."
-    }
-}
-
-// MARK: - 도구: 이름 변경
-
-@available(macOS 26.0, *)
-struct RenameTool: Tool {
-    let ctx: AIToolContext
-    let name = "renameFile"
-    let description = "Rename a file or folder, keeping it in the same folder."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Path of the file or folder to rename.")
-        var path: String
-        @Guide(description: "New name only (not a path), including the extension.")
-        var newName: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let src = await ctx.resolve(arguments.path) else { return "Invalid path." }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: src.path) else { return "Not found: \(src.path)" }
-        let newName = (arguments.newName as NSString).lastPathComponent
-        guard !newName.isEmpty else { return "New name is empty." }
-        let dst = src.deletingLastPathComponent().appendingPathComponent(newName)
-        if fm.fileExists(atPath: dst.path) { return "A file named \(newName) already exists." }
-
-        guard await ctx.confirm("이름 변경", "\(src.lastPathComponent)  →  \(newName)") else {
-            return cancelledMessage
-        }
-        do { try fm.moveItem(at: src, to: dst) } catch { return "Failed: \(error.localizedDescription)" }
-        await ctx.log("✏️ \(src.lastPathComponent) → \(newName)")
-        await ctx.reloadPanes()
-        return "Renamed to \(newName)."
-    }
-}
-
-// MARK: - 도구: 복사 / 이동
-
-@available(macOS 26.0, *)
-struct CopyMoveTool: Tool {
-    let ctx: AIToolContext
-    let name = "copyOrMoveFiles"
-    let description = "Copy or move files and folders into a destination folder."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Paths of the files or folders to copy or move.")
-        var paths: [String]
-        @Guide(description: "Destination folder path.")
-        var destination: String
-        @Guide(description: "true to move, false to copy.")
-        var move: Bool
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let dest = await ctx.resolve(arguments.destination) else { return "Invalid destination." }
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: dest.path, isDirectory: &isDir), isDir.boolValue else {
-            return "Destination folder not found: \(dest.path)"
-        }
-        var sources: [URL] = []
-        for p in arguments.paths {
-            guard let u = await ctx.resolve(p), fm.fileExists(atPath: u.path) else {
-                return "Not found: \(p)"
-            }
-            sources.append(u)
-        }
-        guard !sources.isEmpty else { return "No files given." }
-
-        let verb = arguments.move ? "이동" : "복사"
-        let list = sources.prefix(10).map { $0.lastPathComponent }.joined(separator: "\n")
-            + (sources.count > 10 ? "\n… 외 \(sources.count - 10)개" : "")
-        guard await ctx.confirm("\(sources.count)개 항목 \(verb)", "\(list)\n\n→ \(displayPath(dest))") else {
-            return cancelledMessage
-        }
-
-        var done = 0, failed: [String] = []
-        for src in sources {
-            let dst = dest.appendingPathComponent(src.lastPathComponent)
-            if fm.fileExists(atPath: dst.path) { failed.append("\(src.lastPathComponent) (already exists)"); continue }
-            do {
-                if arguments.move { try fm.moveItem(at: src, to: dst) } else { try fm.copyItem(at: src, to: dst) }
-                done += 1
-            } catch {
-                failed.append("\(src.lastPathComponent) (\(error.localizedDescription))")
-            }
-        }
-        await ctx.log("📦 \(done)개 \(verb) → \(displayPath(dest))" + (failed.isEmpty ? "" : " / 실패 \(failed.count)개"))
-        await ctx.reloadPanes()
-        return "\(arguments.move ? "Moved" : "Copied") \(done) item(s)."
-            + (failed.isEmpty ? "" : " Failed: " + failed.joined(separator: ", "))
-    }
-}
-
-// MARK: - 도구: 휴지통으로 이동 (삭제)
-
-@available(macOS 26.0, *)
-struct TrashTool: Tool {
-    let ctx: AIToolContext
-    let name = "moveToTrash"
-    let description = "Delete files or folders by moving them to the Trash."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Paths of the files or folders to delete.")
-        var paths: [String]
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        let fm = FileManager.default
-        var targets: [URL] = []
-        for p in arguments.paths {
-            guard let u = await ctx.resolve(p), fm.fileExists(atPath: u.path) else { return "Not found: \(p)" }
-            targets.append(u)
-        }
-        guard !targets.isEmpty else { return "No files given." }
-
-        let list = targets.prefix(10).map { $0.lastPathComponent }.joined(separator: "\n")
-            + (targets.count > 10 ? "\n… 외 \(targets.count - 10)개" : "")
-        guard await ctx.confirm("\(targets.count)개 항목을 휴지통으로", list, destructive: true) else {
-            return cancelledMessage
-        }
-
-        var done = 0, failed: [String] = []
-        for u in targets {
-            do { try fm.trashItem(at: u, resultingItemURL: nil); done += 1 }
-            catch { failed.append(u.lastPathComponent) }
-        }
-        await ctx.log("🗑 \(done)개 휴지통으로 이동" + (failed.isEmpty ? "" : " / 실패 \(failed.count)개"))
-        await ctx.reloadPanes()
-        return "Moved \(done) item(s) to the Trash." + (failed.isEmpty ? "" : " Failed: " + failed.joined(separator: ", "))
-    }
-}
-
-// MARK: - 도구: 파일 열기 / 앱 실행
-
-@available(macOS 26.0, *)
-struct OpenFileTool: Tool {
-    let ctx: AIToolContext
-    let name = "openFile"
-    let description = "Open a file with its default app, or launch an application (.app)."
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "Path of the file or application to open.")
-        var path: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let url = await ctx.resolve(arguments.path),
-              FileManager.default.fileExists(atPath: url.path) else {
-            return "Not found: \(arguments.path)"
-        }
-        guard await ctx.confirm("열기 / 실행", displayPath(url)) else { return cancelledMessage }
-        let ok = await MainActor.run { NSWorkspace.shared.open(url) }
-        await ctx.log(ok ? "▶️ 열기: \(url.lastPathComponent)" : "⚠️ 열기 실패: \(url.lastPathComponent)")
-        return ok ? "Opened \(url.lastPathComponent)." : "Failed to open \(url.lastPathComponent)."
-    }
-}
-
-// MARK: - 도구: 셸 명령 실행
-
-@available(macOS 26.0, *)
-struct ShellTool: Tool {
-    let ctx: AIToolContext
-    let name = "runShellCommand"
-    let description = """
-        Run a zsh shell command in the current folder and return its output. \
-        Use only when no other tool fits (for example compressing, searching or converting files).
-        """
-
-    @Generable
-    struct Arguments {
-        @Guide(description: "The zsh command to run.")
-        var command: String
-    }
-
-    func call(arguments: Arguments) async throws -> String {
-        guard let dir = await ctx.currentDir else { return "No current folder." }
-        let cmd = arguments.command
-        guard await ctx.confirm("셸 명령 실행", "$ \(cmd)\n\n위치: \(displayPath(dir))", destructive: true) else {
-            return cancelledMessage
-        }
-        await ctx.log("⌨️ $ \(cmd)")
-
-        let result: (status: Int32, output: String) = await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lc", cmd]
-            p.currentDirectoryURL = dir
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            do { try p.run() } catch { return (-1, error.localizedDescription) }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return (p.terminationStatus, String(decoding: data, as: UTF8.self))
-        }.value
-
-        await ctx.reloadPanes()
-        var out = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if out.count > 1500 { out = String(out.prefix(1500)) + "\n…(truncated)" }
-        if !out.isEmpty { await ctx.log(out) }
-        return "Exit status \(result.status).\n\(out.isEmpty ? "(no output)" : out)"
     }
 }
 
