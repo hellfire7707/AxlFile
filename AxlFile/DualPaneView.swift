@@ -9,17 +9,33 @@ struct DualPaneView: View {
 
     var body: some View {
         GeometryReader { geo in
-            HStack(spacing: 0) {
-                PaneView(pane: appState.leftPane, paneID: .left, focusedPane: $focusedPane)
-                    .environment(appState)
-                    .frame(width: max(160, (geo.size.width - dividerW) * splitRatio))
+            let leftW = max(160, (geo.size.width - dividerW) * splitRatio)
+            VStack(spacing: 0) {
+                // 탭바 (좌/우)
+                HStack(spacing: 0) {
+                    PaneHeaderView(pane: appState.leftPane, paneID: .left)
+                        .frame(width: leftW)
+                    NX.dividerBg
+                        .frame(width: dividerW)
+                    PaneHeaderView(pane: appState.rightPane, paneID: .right)
+                        .frame(maxWidth: .infinity)
+                }
+                .fixedSize(horizontal: false, vertical: true)
 
-                MiddleDivider(splitRatio: $splitRatio, totalWidth: geo.size.width, dividerW: dividerW)
-                    .environment(appState)
+                // 공용 툴바 — 탭 아래, 경로바 위
+                MainToolbar()
+                    .zIndex(1)      // 풍선 도움말이 아래 경로바에 가려지지 않도록
 
-                PaneView(pane: appState.rightPane, paneID: .right, focusedPane: $focusedPane)
-                    .environment(appState)
-                    .frame(maxWidth: .infinity)
+                // 패널 본문 (좌/우)
+                HStack(spacing: 0) {
+                    PaneView(pane: appState.leftPane, paneID: .left, focusedPane: $focusedPane)
+                        .frame(width: leftW)
+
+                    MiddleDivider(splitRatio: $splitRatio, totalWidth: geo.size.width, dividerW: dividerW)
+
+                    PaneView(pane: appState.rightPane, paneID: .right, focusedPane: $focusedPane)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .onChange(of: focusedPane) { _, newVal in

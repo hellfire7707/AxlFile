@@ -198,6 +198,9 @@ class TabInfo: Identifiable {
     var sortAscending = true
     var isLoading = false
 
+    /// 아이콘 뷰 여부 (탭마다 따로 유지)
+    var showIconView = false
+
     var historyBack: [URL] = []
     var historyForward: [URL] = []
 

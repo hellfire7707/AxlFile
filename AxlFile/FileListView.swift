@@ -39,7 +39,7 @@ struct FileListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if appState.showIconView {
+            if tab.showIconView {
                 iconScrollView
             } else {
                 if columnCount <= 2 { ColumnHeaderView(tab: tab) }
@@ -200,7 +200,7 @@ struct FileListView: View {
 
     // 아이콘 뷰: iconColCount칸, 목록: 1~2열=1칸, 3~4열=columnCount칸
     private var cursorStep: Int {
-        if appState.showIconView { return iconColCount }
+        if tab.showIconView { return iconColCount }
         return columnCount <= 2 ? 1 : columnCount
     }
 
@@ -228,9 +228,9 @@ struct FileListView: View {
                 moveCursor(by: cursorStep)
             }
             return .handled
-        case .leftArrow where columnCount > 1 || appState.showIconView:
+        case .leftArrow where columnCount > 1 || tab.showIconView:
             anchorID = nil; moveCursor(by: -1); return .handled
-        case .rightArrow where columnCount > 1 || appState.showIconView:
+        case .rightArrow where columnCount > 1 || tab.showIconView:
             anchorID = nil; moveCursor(by: 1);  return .handled
         case .pageUp:    anchorID = nil; moveCursor(by: -20); return .handled
         case .pageDown:  anchorID = nil; moveCursor(by:  20); return .handled

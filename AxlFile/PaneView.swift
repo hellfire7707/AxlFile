@@ -3,12 +3,15 @@ import Combine
 import AppKit
 
 // MARK: - PaneView
+//
+// 패널을 위/아래 두 부분으로 나눈다. DualPaneView 가 두 패널의 탭바(위) 사이에
+// 공용 툴바(MainToolbar)를 끼워 넣기 위함이다.
 
-struct PaneView: View {
+/// 패널 상단 — 활성 표시선 + 탭바
+struct PaneHeaderView: View {
     @Environment(AppState.self) private var appState
     var pane: PaneState
     var paneID: PaneID
-    var focusedPane: FocusState<PaneID?>.Binding
 
     private var isActive: Bool { appState.activePaneID == paneID }
 
@@ -21,7 +24,22 @@ struct PaneView: View {
 
             TabBarView(pane: pane, paneID: paneID)
                 .environment(appState)
+        }
+        .background(NX.bg)
+    }
+}
 
+/// 패널 본문 — 경로바 / 폴더정보바 / 파일목록 / 파일정보바
+struct PaneView: View {
+    @Environment(AppState.self) private var appState
+    var pane: PaneState
+    var paneID: PaneID
+    var focusedPane: FocusState<PaneID?>.Binding
+
+    private var isActive: Bool { appState.activePaneID == paneID }
+
+    var body: some View {
+        VStack(spacing: 0) {
             if let tab = pane.activeTab {
                 PathBarView(tab: tab)
                     .environment(appState)
@@ -46,17 +64,14 @@ struct PaneView: View {
     }
 }
 
-// MARK: - Tab Bar
+// MARK: - Main Toolbar  (양 패널 공용 — 활성 패널 기준으로 동작)
 
-struct TabBarView: View {
+struct MainToolbar: View {
     @Environment(AppState.self) private var appState
-    var pane: PaneState
-    var paneID: PaneID
     @State private var showFavorites = false
 
-    private let fm = FileManager.default
-    private var favorites: [(name: String, icon: String, url: URL)] {
-        let home = fm.homeDirectoryForCurrentUser
+    private var systemFavorites: [(name: String, icon: String, url: URL)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
         return [
             ("응용 프로그램", "app.badge",            URL(fileURLWithPath: "/Applications")),
             ("데스크탑",     "menubar.dock.rectangle", home.appendingPathComponent("Desktop")),
@@ -66,6 +81,159 @@ struct TabBarView: View {
         ]
     }
 
+    var body: some View {
+        let pane = appState.activePane
+        let tab = pane.activeTab
+        HStack(spacing: 2) {
+            // 뒤로/앞으로 (활성 패널의 현재 탭 기록)
+            iBtn("chevron.left", "뒤로",
+                 disabled: tab?.historyBack.isEmpty ?? true) {
+                if let tab { appState.navigateBack(tab: tab) }
+            }
+            iBtn("chevron.right", "앞으로",
+                 disabled: tab?.historyForward.isEmpty ?? true) {
+                if let tab { appState.navigateForward(tab: tab) }
+            }
+            iBtn("arrow.clockwise", "새로고침 (F5)", disabled: tab == nil) {
+                if let tab { Task { await appState.loadTab(tab) } }
+            }
+
+            sep
+
+            // 파일 작업
+            iBtn("doc.on.doc",                   "반대 패널로 복사 (F3)") { appState.copySelectionToOpposite() }
+            iBtn("arrow.right.doc.on.clipboard", "반대 패널로 이동 (F4)") { appState.moveSelectionToOpposite() }
+            iBtn("folder.badge.plus",            "새 폴더 (F7)") { appState.newFolderName = ""; appState.showNewFolder = true }
+            iBtn("trash",                        "삭제 (F8)")    { appState.deleteSelection() }
+
+            sep
+
+            // 유틸리티
+            iBtn("network",                "SFTP 연결 (F9)")  { appState.showFTP = true }
+            iBtn("star", "즐겨찾기로 이동", highlighted: showFavorites, disabled: tab == nil) {
+                showFavorites.toggle()
+            }
+            .popover(isPresented: $showFavorites, arrowEdge: .bottom) {
+                if let tab {
+                    FavoritesPopover(tab: tab, systemFavorites: systemFavorites) { url in
+                        showFavorites = false
+                        appState.navigate(tab: tab, to: url)
+                    }
+                    .environment(appState)
+                }
+            }
+            iBtn("bookmark",               "즐겨찾기 관리 (⌘D)") { appState.showBookmarks = true }
+            iBtn("arrow.left.arrow.right", "파일 비교 (F11)") { appState.openDiff() }
+            iBtn("terminal",               "커맨드 바 (F12)") { appState.showCommandBar.toggle() }
+
+            sep
+
+            // 숨김 파일 토글 (활성 패널)
+            iBtn(pane.showHidden ? "eye" : "eye.slash",
+                 pane.showHidden ? "숨김 파일 숨기기" : "숨김 파일 표시",
+                 highlighted: pane.showHidden) {
+                pane.showHidden.toggle()
+                Task { await appState.reload(pane: pane) }
+            }
+            // 아이콘 뷰 토글
+            // 아이콘 뷰 토글 (활성 패널의 현재 탭만)
+            iBtn("square.grid.2x2", "아이콘 뷰 전환", highlighted: tab?.showIconView ?? false,
+                 disabled: tab == nil) {
+                tab?.showIconView.toggle()
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(NX.headerBg)
+        .overlay(alignment: .bottom) {
+            Rectangle().frame(height: 1).foregroundStyle(NX.separator)
+        }
+    }
+
+    private var sep: some View {
+        Divider().frame(height: 20).padding(.horizontal, 4)
+    }
+
+    private func iBtn(_ icon: String, _ tip: String, highlighted: Bool = false,
+                      disabled: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        ToolbarIconButton(icon: icon, tip: tip, highlighted: highlighted,
+                          disabled: disabled, action: action)
+    }
+}
+
+/// 툴바 아이콘 버튼 + 마우스를 올리면 아래에 뜨는 풍선 도움말.
+/// 시스템 .help() 는 1초 넘게 기다려야 하고 비활성 버튼에선 뜨지 않아 직접 그린다.
+private struct ToolbarIconButton: View {
+    let icon: String
+    let tip: String
+    var highlighted = false
+    var disabled = false
+    let action: () -> Void
+
+    @State private var showTip = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    var body: some View {
+        Button(action: {
+            hideTip()
+            action()
+        }) {
+            Image(systemName: icon)
+                .font(.system(size: 18))
+                .foregroundStyle(highlighted ? Color.accentColor : NX.infoText)
+                .opacity(disabled ? 0.3 : 1)
+                .frame(width: 34, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(disabled)
+        // 비활성 상태에서도 hover 를 받도록 .disabled 바깥에서 감지
+        .onHover { inside in
+            hoverTask?.cancel()
+            if inside {
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    if !Task.isCancelled { showTip = true }
+                }
+            } else {
+                showTip = false
+            }
+        }
+        .overlay(alignment: .top) {
+            if showTip {
+                Text(tip)
+                    .font(.system(size: 11))
+                    .foregroundStyle(NX.fileText)
+                    .fixedSize()
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color(hex: "#404040"))
+                    .overlay { Rectangle().strokeBorder(Color(hex: "#5A5A5A"), lineWidth: 1) }
+                    .shadow(color: .black.opacity(0.5), radius: 4, x: 0, y: 2)
+                    .offset(y: 34)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .zIndex(showTip ? 1 : 0)
+        .animation(.easeOut(duration: 0.12), value: showTip)
+    }
+
+    private func hideTip() {
+        hoverTask?.cancel()
+        showTip = false
+    }
+}
+
+// MARK: - Tab Bar
+
+struct TabBarView: View {
+    @Environment(AppState.self) private var appState
+    var pane: PaneState
+    var paneID: PaneID
     var body: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -96,34 +264,6 @@ struct TabBarView: View {
                 .padding(.horizontal, 4)
             }
 
-            if let tab = pane.activeTab {
-                Rectangle().frame(width: 1, height: 14).foregroundStyle(NX.separator)
-                // 즐겨찾기
-                Button { showFavorites.toggle() } label: {
-                    Image(systemName: "bookmark.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(showFavorites ? Color.accentColor : NX.infoText)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.borderless)
-                .help("즐겨찾기")
-                .popover(isPresented: $showFavorites, arrowEdge: .bottom) {
-                    FavoritesPopover(tab: tab, systemFavorites: favorites) { url in
-                        showFavorites = false
-                        appState.navigate(tab: tab, to: url)
-                    }
-                    .environment(appState)
-                }
-                // 새로고침
-                Button { Task { await appState.loadTab(tab) } } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10))
-                        .foregroundStyle(NX.infoText)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.borderless)
-                .help("새로고침")
-            }
         }
         .frame(height: 26)
         .background(NX.tabBarBg)
@@ -405,50 +545,6 @@ struct FolderInfoBar: View {
 
             Spacer()
 
-            // ── 툴바 버튼 ────────────────────────────────
-            // 파일 작업
-            iBtn("doc.on.doc",                   "반대 패널로 복사 (F3)")   { appState.copySelectionToOpposite(from: pane) }
-            iBtn("arrow.right.doc.on.clipboard", "반대 패널로 이동 (F4)")   { appState.moveSelectionToOpposite(from: pane) }
-            iBtn("folder.badge.plus",            "새 폴더 (F7)") { activate(); appState.newFolderName = ""; appState.showNewFolder = true }
-            iBtn("trash",                        "삭제 (F8)")    { appState.deleteSelection(in: pane) }
-
-            Divider().frame(height: 11).padding(.horizontal, 1)
-
-            // 유틸리티
-            iBtn("network",                "SFTP 연결 (F9)")  { appState.showFTP = true }
-            iBtn("bookmark",               "즐겨찾기 (⌘D)")    { appState.showBookmarks = true }
-            iBtn("arrow.left.arrow.right", "파일 비교 (F11)") { activate(); appState.openDiff() }
-            iBtn("terminal",               "커맨드 바 (F12)") { appState.showCommandBar.toggle() }
-
-            Divider().frame(height: 11).padding(.horizontal, 1)
-
-            // 숨김 토글
-            Button {
-                pane.showHidden.toggle()
-                Task { await appState.reload(pane: pane) }
-            } label: {
-                Image(systemName: pane.showHidden ? "eye" : "eye.slash")
-                    .font(.system(size: 10))
-                    .foregroundStyle(pane.showHidden ? Color.accentColor : NX.infoText)
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.borderless)
-            .help(pane.showHidden ? "숨김 파일 숨기기" : "숨김 파일 표시")
-
-            // 아이콘 뷰 토글
-            Button {
-                appState.showIconView.toggle()
-            } label: {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 10))
-                    .foregroundStyle(appState.showIconView ? Color.accentColor : NX.infoText)
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.borderless)
-            .help("아이콘 뷰 전환")
-
-            Divider().frame(height: 11).padding(.horizontal, 1)
-
             // 여유 공간
             if diskFree > 0 {
                 Text("여유 \(ByteSize.string(diskFree))")
@@ -468,20 +564,6 @@ struct FolderInfoBar: View {
         .onReceive(Timer.publish(every: DiskSpace.refreshInterval, on: .main, in: .common).autoconnect()) { _ in
             diskFree = DiskSpace.free(at: tab.url)
         }
-    }
-
-    private func activate() { appState.activePaneID = paneID }
-
-    @ViewBuilder
-    private func iBtn(_ icon: String, _ tip: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 10))
-                .foregroundStyle(NX.infoText)
-                .frame(width: 18, height: 18)
-        }
-        .buttonStyle(.borderless)
-        .help(tip)
     }
 
     private func fmtSize(_ b: Int64) -> String {
