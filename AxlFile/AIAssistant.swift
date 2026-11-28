@@ -696,7 +696,8 @@ struct AIAssistantView: View {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
+                // LazyVStack 은 아직 그려지지 않은 행으로 scrollTo 가 빗나가므로 VStack 사용 (메시지 수가 적음)
+                VStack(alignment: .leading, spacing: 6) {
                     if ai.messages.isEmpty {
                         Text("""
                             파일 작업을 말로 요청하세요. 예)
@@ -720,13 +721,32 @@ struct AIAssistantView: View {
                         }
                         .id("busy")
                     }
+                    // 맨 아래 기준점
+                    Color.clear.frame(height: 1).id(Self.bottomID)
                 }
                 .padding(8)
             }
+            // 내용이 늘거나 창 크기가 바뀌어도(확인 카드가 나타나 목록이 줄어들 때 포함) 맨 아래를 유지
+            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .sizeChanges)
             .background(NX.listBg)
             .overlay { Rectangle().strokeBorder(NX.separator, lineWidth: 1) }
-            .onChange(of: ai.messages.count) { _, _ in
-                withAnimation { proxy.scrollTo(ai.messages.last?.id, anchor: .bottom) }
+            .onChange(of: ai.messages.count) { _, _ in scrollToBottom(proxy) }
+            .onChange(of: ai.isBusy) { _, _ in scrollToBottom(proxy) }
+            .onChange(of: ai.pendingConfirm?.id) { _, _ in scrollToBottom(proxy) }
+            .onAppear { scrollToBottom(proxy, animated: false) }
+        }
+    }
+
+    private static let bottomID = "ai-bottom"
+
+    /// 레이아웃이 끝난 뒤 맨 아래로 스크롤 (바로 호출하면 새 행 높이가 반영되기 전이라 덜 내려감)
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            } else {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
         }
     }
