@@ -54,7 +54,6 @@ struct PaneView: View {
                     focusedPane: focusedPane
                 )
                 .environment(appState)
-
                 PaneFileInfoBar(tab: tab)
             } else {
                 Spacer()
@@ -125,6 +124,11 @@ struct MainToolbar: View {
             iBtn("bookmark",               "즐겨찾기 관리 (⌘D)") { appState.showBookmarks = true }
             iBtn("arrow.left.arrow.right", "파일 비교 (F11)") { appState.openDiff() }
             iBtn("terminal",               "커맨드 바 (F12)") { appState.showCommandBar.toggle() }
+            if #available(macOS 26.0, *) {
+                iBtn("sparkles", "AI 어시스턴트 (Apple Intelligence)", highlighted: appState.showAI) {
+                    appState.showAI = true
+                }
+            }
 
             sep
 

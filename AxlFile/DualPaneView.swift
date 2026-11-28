@@ -11,6 +11,10 @@ struct DualPaneView: View {
         GeometryReader { geo in
             let leftW = max(160, (geo.size.width - dividerW) * splitRatio)
             VStack(spacing: 0) {
+                // 공용 툴바 — 맨 위 (탭바 위)
+                MainToolbar()
+                    .zIndex(1)      // 풍선 도움말이 아래 탭바에 가려지지 않도록
+
                 // 탭바 (좌/우)
                 HStack(spacing: 0) {
                     PaneHeaderView(pane: appState.leftPane, paneID: .left)
@@ -22,10 +26,6 @@ struct DualPaneView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
-                // 공용 툴바 — 탭 아래, 경로바 위
-                MainToolbar()
-                    .zIndex(1)      // 풍선 도움말이 아래 경로바에 가려지지 않도록
-
                 // 패널 본문 (좌/우)
                 HStack(spacing: 0) {
                     PaneView(pane: appState.leftPane, paneID: .left, focusedPane: $focusedPane)
@@ -35,6 +35,23 @@ struct DualPaneView: View {
 
                     PaneView(pane: appState.rightPane, paneID: .right, focusedPane: $focusedPane)
                         .frame(maxWidth: .infinity)
+                }
+                // AI 어시스턴트 — 양 패널 위에 떠 있는 창.
+                // 처음엔 활성 패널 위에 뜨고, 사용자가 옮긴 뒤엔 반대 패널까지 자유롭게 이동한다.
+                .overlay {
+                    if appState.showAI {
+                        if #available(macOS 26.0, *) {
+                            GeometryReader { bodyGeo in
+                                let paneArea = appState.activePaneID == .left
+                                    ? CGRect(x: 0, y: 0, width: leftW, height: bodyGeo.size.height)
+                                    : CGRect(x: leftW + dividerW, y: 0,
+                                             width: max(0, bodyGeo.size.width - leftW - dividerW),
+                                             height: bodyGeo.size.height)
+                                AIAssistantView(container: bodyGeo.size, paneArea: paneArea)
+                                    .environment(appState)
+                            }
+                        }
+                    }
                 }
             }
         }

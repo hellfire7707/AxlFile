@@ -100,6 +100,25 @@ class AppState {
     var showZipName = false
     var zipNameText = ""
 
+    // MARK: - AI 어시스턴트 (Apple Intelligence, macOS 26+)
+    var showAI = false
+    @ObservationIgnored private var aiStorage: AnyObject?
+
+    /// AI 창이 펼쳐져 입력창이 포커스를 갖는 상태인지 (접혀 있으면 파일 목록이 키 입력을 받는다)
+    var isAIExpanded: Bool {
+        guard showAI else { return false }
+        if #available(macOS 26.0, *), let a = aiStorage as? AIAssistant { return !a.isCollapsed }
+        return true
+    }
+
+    @available(macOS 26.0, *)
+    var aiAssistant: AIAssistant {
+        if let a = aiStorage as? AIAssistant { return a }
+        let a = AIAssistant(appState: self)
+        aiStorage = a
+        return a
+    }
+
     // MARK: - 덮어쓰기 충돌 다이얼로그
     var overwriteConflict: OverwriteConflict?
 
@@ -109,7 +128,7 @@ class AppState {
     var isDialogOpen: Bool {
         showNewFolder || showNewFile || showRename || showZipName || showDeleteConfirm
             || showFTP || showViewer || showProperties || showBookmarks || showDiff
-            || showPermissions || errorAlert != nil || overwriteConflict != nil
+            || showPermissions || isAIExpanded || errorAlert != nil || overwriteConflict != nil
     }
 
     init() {
